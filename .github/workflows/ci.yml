@@ -1,26 +1,38 @@
+
 # RailShack · 50 Microservices Project by DevOps Shack
-# Copyright (c) 2026 DevOps Shack (Aditya Jaiswal) · https://devopsshack.com · https://www.youtube.com/@devopsshack
-# SPDX-License-Identifier: Apache-2.0 · Keep this notice and the NOTICE file in any copy or derivative work.
-# CI — test all 50 microservices, validate the Helm chart, build and push images to GHCR.
+# Copyright (c) 2026 DevOps Shack (Aditya Jaiswal)
+# https://devopsshack.com
+# https://www.youtube.com/@devopsshack
+# SPDX-License-Identifier: Apache-2.0
 #
-# On every push and pull request:
-#   1. plan       works out which images changed (scripts/ci/plan.py)
-#   2. test       starts all 50 services on the runner and runs the end-to-end smoke test
-#   3. helm       lints and renders the chart for every environment and validates it with kubeconform
-#   4. build      builds only the changed images (matrix, in parallel), scans them with Trivy, pushes to GHCR
-#   5. retag      gives unchanged images the same commit tag, so one tag = one complete release
+# Keep this notice and the NOTICE file in any copy or derivative work.
+#
+# CI:
+#   1. plan       identifies changed services
+#   2. test       tests all 50 services with PostgreSQL and Redis
+#   3. manifests  builds and validates Kubernetes manifests with Kustomize
+#   4. build      builds, scans and pushes changed images to GHCR
+#   5. retag      tags unchanged images with the current commit tag
+#
+# Deployment is handled separately by cd.yml on the self-hosted
+# runner connected to the local kubeadm cluster.
+
 name: CI
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
+
   pull_request:
+
   workflow_dispatch:
     inputs:
       build_all:
-        description: Rebuild all 50 images
+        description: Rebuild all 50 service images
         type: boolean
         default: true
+        required: false
 
 permissions:
   contents: read
@@ -32,124 +44,284 @@ concurrency:
 
 env:
   REGISTRY: ghcr.io
+  KUBERNETES_VERSION: "1.30.0"
+  KUSTOMIZE_DIR: k8s/overlays/production
 
 jobs:
+
+  # ---------------------------------------------------------
+  # JOB 1: PLAN
+  # Determine which microservices need new images.
+  # ---------------------------------------------------------
+
   plan:
+    name: Plan changed services
     runs-on: ubuntu-latest
+
     outputs:
       changed: ${{ steps.plan.outputs.changed }}
       unchanged: ${{ steps.plan.outputs.unchanged }}
       tag: ${{ steps.tag.outputs.tag }}
+
     steps:
-      - uses: actions/checkout@v4
-        with: { fetch-depth: 0 }
-      - id: tag
-        run: echo "tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
-      - id: plan
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Generate image tag
+        id: tag
+        run: |
+          echo "tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - name: Identify changed services
+        id: plan
         env:
           BUILD_ALL: ${{ github.event_name == 'workflow_dispatch' && inputs.build_all }}
           BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
-        run: python3 scripts/ci/plan.py
+        run: |
+          python3 scripts/ci/plan.py
+
+
+  # ---------------------------------------------------------
+  # JOB 2: TEST
+  # Test all 50 services and their database dependencies.
+  # ---------------------------------------------------------
 
   test:
+    name: Test all microservices
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    # A real PostgreSQL and Redis, so the test covers the database and the cache too.
+    timeout-minutes: 30
+
     services:
       postgres:
         image: postgres:16-alpine
-        env: { POSTGRES_DB: railshack, POSTGRES_USER: railshack, POSTGRES_PASSWORD: ci-only-password }
-        ports: ["5432:5432"]
-        options: --health-cmd "pg_isready -U railshack" --health-interval 5s --health-retries 20
+        env:
+          POSTGRES_DB: railshack
+          POSTGRES_USER: railshack
+          POSTGRES_PASSWORD: ci-only-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U railshack"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
       redis:
         image: redis:7-alpine
-        ports: ["6379:6379"]
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
     env:
       DATABASE_URL: postgres://railshack:ci-only-password@localhost:5432/railshack
       REDIS_ADDR: localhost:6379
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with: { go-version: "1.24", cache: false }
-      - uses: actions/setup-node@v4
-        with: { node-version: "22" }
-      - uses: actions/setup-python@v5
-        with: { python-version: "3.13" }
-      - uses: actions/setup-java@v4
-        with: { distribution: temurin, java-version: "21" }
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
       - name: Vet Go services
-        run: for d in libs/gokit services/*/; do [ -f "$d/go.mod" ] && (cd "$d" && go vet ./...); done
-      - name: Syntax-check Node and Python services
         run: |
-          for f in services/*/index.js libs/nodekit/railshack-kit/index.js services/frontend/public/app.js; do node --check "$f"; done
-          python3 -m py_compile libs/pykit/railkit.py services/*/app.py
+          for d in libs/gokit services/*/; do
+            if [ -f "$d/go.mod" ]; then
+              echo "Checking $d"
+              (cd "$d" && go vet ./...)
+            fi
+          done
+
+      - name: Syntax-check Node.js services
+        run: |
+          for f in services/*/index.js \
+                   libs/nodekit/railshack-kit/index.js \
+                   services/frontend/public/app.js; do
+            if [ -f "$f" ]; then
+              node --check "$f"
+            fi
+          done
+
+      - name: Compile Python services
+        run: |
+          python3 -m py_compile \
+            libs/pykit/railkit.py \
+            services/*/app.py
+
       - name: Start all 50 services
-        run: scripts/ci/start-services.sh
-      - name: End-to-end smoke test
-        run: scripts/smoke-test.sh http://localhost:9050
+        run: |
+          chmod +x scripts/ci/start-services.sh
+          scripts/ci/start-services.sh
+
+      - name: Run end-to-end smoke test
+        run: |
+          chmod +x scripts/smoke-test.sh
+          scripts/smoke-test.sh http://localhost:9050
+
       - name: Upload service logs on failure
         if: failure()
         uses: actions/upload-artifact@v4
-        with: { name: service-logs, path: .run/logs }
+        with:
+          name: railshack-service-logs
+          path: .run/logs
+          if-no-files-found: ignore
+          retention-days: 7
 
-  helm:
+
+  # ---------------------------------------------------------
+  # JOB 3: KUBERNETES MANIFEST VALIDATION
+  #
+  # Replaces the original Helm lint and template job.
+  # No Helm, AWS, EKS or cloud-specific resources.
+  # ---------------------------------------------------------
+
+  manifests:
+    name: Validate Kubernetes manifests
     runs-on: ubuntu-latest
+
     steps:
-      - uses: actions/checkout@v4
-      - run: helm version   # Helm comes preinstalled on GitHub's Ubuntu runners
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up kubectl
+        uses: azure/setup-kubectl@v4
+        with:
+          version: v1.30.14
+
       - name: Install kubeconform
         run: |
-          curl -sSL https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz | tar xz
-          sudo mv kubeconform /usr/local/bin/
-      - name: Lint and validate every environment
+          curl -sSL \
+            https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz \
+            | tar xz
+
+          sudo install kubeconform /usr/local/bin/kubeconform
+
+      - name: Check Kubernetes manifest directory
         run: |
-          helm lint helm/railshack
-          DOMAIN="-f helm/railshack/values-eks.yaml --set access.host=railshack.example.com --set access.alb.certificateArns[0]=arn:aws:acm:ap-south-1:123456789012:certificate/example"
-          for env in "" "-f helm/railshack/values-eks.yaml" "$DOMAIN" "-f helm/railshack/values-eks.yaml -f helm/railshack/values-blackfriday.yaml"; do
-            echo "::group::helm template $env"
-            helm template railshack helm/railshack -n railshack $env > rendered.yaml
-            # Core resources are validated against Kubernetes 1.36. EKS IngressClassParams has no
-            # public schema, so it is skipped.
-            kubeconform -strict -summary -kubernetes-version 1.36.0 -ignore-missing-schemas \
-              -schema-location default \
-              -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
-              rendered.yaml
-            echo "::endgroup::"
-          done
+          test -f "${KUSTOMIZE_DIR}/kustomization.yaml" || \
+          test -f "${KUSTOMIZE_DIR}/Kustomization" || \
+          {
+            echo "ERROR: Kustomize production directory is missing."
+            echo "Expected: ${KUSTOMIZE_DIR}"
+            exit 1
+          }
+
+      - name: Build production manifests
+        run: |
+          mkdir -p .ci
+
+          kubectl kustomize "${KUSTOMIZE_DIR}" \
+            > .ci/rendered-production.yaml
+
+          test -s .ci/rendered-production.yaml
+
+      - name: Validate Kubernetes resources
+        run: |
+          kubeconform \
+            -strict \
+            -summary \
+            -kubernetes-version "${KUBERNETES_VERSION}" \
+            -ignore-missing-schemas \
+            -schema-location default \
+            -schema-location \
+            'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
+            .ci/rendered-production.yaml
+
+      - name: Upload rendered Kubernetes manifests
+        uses: actions/upload-artifact@v4
+        with:
+          name: railshack-kubernetes-manifests
+          path: .ci/rendered-production.yaml
+          retention-days: 7
+
+
+  # ---------------------------------------------------------
+  # JOB 4: BUILD, SCAN AND PUSH
+  #
+  # Build only changed services.
+  # Publish images to GitHub Container Registry.
+  # ---------------------------------------------------------
 
   build:
-    needs: [plan, test, helm]
+    name: Build ${{ matrix.service }}
+    needs:
+      - plan
+      - test
+      - manifests
+
     if: needs.plan.outputs.changed != '[]'
+
     runs-on: ubuntu-latest
+
     strategy:
       fail-fast: false
       max-parallel: 20
+
       matrix:
         service: ${{ fromJSON(needs.plan.outputs.changed) }}
+
     steps:
-      - uses: actions/checkout@v4
-      - name: Image name
-        run: echo "IMAGE=${REGISTRY}/${GITHUB_REPOSITORY_OWNER,,}/railshack-${{ matrix.service }}" >> "$GITHUB_ENV"
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set image name
+        run: |
+          OWNER="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+
+          echo "IMAGE=${REGISTRY}/${OWNER}/railshack-${{ matrix.service }}" \
+            >> "$GITHUB_ENV"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
         if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build${{ github.event_name != 'pull_request' && ' and push' || '' }}
+
+      - name: Build and publish image
         uses: docker/build-push-action@v6
         with:
           context: .
           file: services/${{ matrix.service }}/Dockerfile
-          # Multi-arch on main: amd64 for most nodes, arm64 for Graviton / Apple Silicon.
-          # Pull requests build amd64 only, so the image can be loaded locally for the Trivy scan.
+
           platforms: ${{ github.event_name == 'pull_request' && 'linux/amd64' || 'linux/amd64,linux/arm64' }}
+
           push: ${{ github.event_name != 'pull_request' }}
           load: ${{ github.event_name == 'pull_request' }}
+
           tags: |
             ${{ env.IMAGE }}:${{ needs.plan.outputs.tag }}
             ${{ github.ref == 'refs/heads/main' && format('{0}:latest', env.IMAGE) || '' }}
+
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
@@ -157,10 +329,12 @@ jobs:
             org.opencontainers.image.vendor=DevOps Shack
             org.opencontainers.image.url=https://devopsshack.com
             org.opencontainers.image.licenses=Apache-2.0
+
           cache-from: type=gha,scope=${{ matrix.service }}
           cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+
       - name: Scan image with Trivy
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0, pinned by commit
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
         env:
           TRIVY_USERNAME: ${{ github.actor }}
           TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
@@ -168,28 +342,58 @@ jobs:
           image-ref: ${{ env.IMAGE }}:${{ needs.plan.outputs.tag }}
           severity: CRITICAL,HIGH
           ignore-unfixed: true
-          exit-code: "0"   # report only; set to "1" to fail the build on findings
+          exit-code: "0"
+
+
+  # ---------------------------------------------------------
+  # JOB 5: RETAG UNCHANGED IMAGES
+  #
+  # Ensures every release tag contains all 50 service images.
+  # ---------------------------------------------------------
 
   retag:
-    needs: [plan, build]
+    name: Retag unchanged service images
+
+    needs:
+      - plan
+      - build
+
     if: >-
-      always() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' &&
-      needs.plan.outputs.unchanged != '[]' && (needs.build.result == 'success' || needs.build.result == 'skipped')
+      always() &&
+      github.event_name != 'pull_request' &&
+      github.ref == 'refs/heads/main' &&
+      needs.plan.outputs.unchanged != '[]' &&
+      (needs.build.result == 'success' || needs.build.result == 'skipped')
+
     runs-on: ubuntu-latest
+
     steps:
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Re-tag unchanged images with this commit's tag
+
+      - name: Retag unchanged images
         env:
           UNCHANGED: ${{ needs.plan.outputs.unchanged }}
           TAG: ${{ needs.plan.outputs.tag }}
+
         run: |
-          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          OWNER="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+
+          echo "Retagging unchanged RailShack images with ${TAG}"
+
           for svc in $(echo "$UNCHANGED" | jq -r '.[]'); do
-            img="${REGISTRY}/${owner}/railshack-${svc}"
-            docker buildx imagetools create -t "${img}:${TAG}" "${img}:latest"
+            IMAGE="${REGISTRY}/${OWNER}/railshack-${svc}"
+
+            echo "Retagging ${IMAGE}"
+
+            docker buildx imagetools create \
+              --tag "${IMAGE}:${TAG}" \
+              "${IMAGE}:latest"
           done
