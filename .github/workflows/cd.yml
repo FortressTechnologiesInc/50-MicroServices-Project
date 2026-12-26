@@ -1,13 +1,32 @@
+
 # RailShack · 50 Microservices Project by DevOps Shack
-# Copyright (c) 2026 DevOps Shack (Aditya Jaiswal) · https://devopsshack.com · https://www.youtube.com/@devopsshack
-# SPDX-License-Identifier: Apache-2.0 · Keep this notice and the NOTICE file in any copy or derivative work.
-# CD — deploy RailShack to AWS EKS with Helm, together with Prometheus + Grafana for its metrics.
+# Copyright (c) 2026 DevOps Shack (Aditya Jaiswal)
+# https://devopsshack.com · https://www.youtube.com/@devopsshack
+# SPDX-License-Identifier: Apache-2.0
+# Keep this notice and the NOTICE file in any copy or derivative work.
 #
-# Runs automatically when CI succeeds on main, or manually from the Actions tab.
-# Logs in to AWS with OIDC — no long-lived AWS keys are stored in GitHub.
+# CD — deploy RailShack to a local kubeadm cluster.
+# Uses GitHub Actions, GHCR, kubectl, Kustomize and MetalLB.
+# No AWS, EKS, Helm, OIDC or long-lived AWS credentials.
 #
-# Repository variables: AWS_REGION, EKS_CLUSTER
-# Repository secret:    AWS_ROLE_ARN   (created by cluster/github-oidc-aws.sh)
+# Automatic: after successful CI on main.
+# Manual: Actions tab, with an image tag.
+#
+# Required repository secret:
+#   GHCR_PULL_TOKEN (read:packages, if GHCR packages are private)
+#
+# Required repository variable:
+#   KUBECONFIG_CONTEXT (optional, expected context name)
+#
+# Required self-hosted runner:
+#   nodgitlab, labelled railshack-kubeadm
+#
+# Expected repository paths:
+#   k8s/overlays/production
+#   cluster/monitoring
+#   services.json
+#   scripts/ci/smoke-remote.sh
+
 name: CD
 
 on:
@@ -15,102 +34,284 @@ on:
     workflows: [CI]
     types: [completed]
     branches: [main]
+
   workflow_dispatch:
     inputs:
       tag:
-        description: Image tag to deploy (e.g. sha-1a2b3c4 or latest)
+        description: Image tag to deploy, for example sha-1a2b3c4 or latest
+        required: true
         default: latest
-      blackfriday:
-        description: Apply the Black Friday autoscaling profile
-        type: boolean
-        default: false
+        type: string
 
 permissions:
   contents: read
-  id-token: write   # needed for the OIDC login to AWS
+  packages: read
 
 concurrency:
-  group: cd-eks
+  group: cd-kubeadm
   cancel-in-progress: false
 
 env:
   NAMESPACE: railshack
+  MONITORING_NAMESPACE: monitoring
+  KUSTOMIZE_DIR: k8s/overlays/production
+  MONITORING_DIR: cluster/monitoring
 
 jobs:
-  deploy-eks:
-    # Automatic runs deploy only after a green CI run on main.
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
-    runs-on: ubuntu-latest
-    environment: production-eks
+  deploy-kubeadm:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_branch == 'main'
+      )
+
+    runs-on: [self-hosted, linux, x64, railshack-kubeadm]
+    environment: production-kubeadm
+
     steps:
       - name: Work out what to deploy
-        id: v
+        id: version
         env:
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           INPUT_TAG: ${{ inputs.tag }}
+        shell: bash
         run: |
-          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
-            echo "tag=$INPUT_TAG" >> "$GITHUB_OUTPUT"; echo "ref=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+            TAG="$INPUT_TAG"
+            REF="$GITHUB_SHA"
           else
-            echo "tag=sha-${HEAD_SHA::7}" >> "$GITHUB_OUTPUT"; echo "ref=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+            TAG="sha-${HEAD_SHA:0:7}"
+            REF="$HEAD_SHA"
           fi
-      - uses: actions/checkout@v4
-        with: { ref: "${{ steps.v.outputs.ref }}" }
-      - name: Show the identity GitHub sends to AWS (OIDC claims, not the token)
-        # If the AWS login says "Not authorized", compare "sub" here with the role's trust policy.
-        run: |
-          curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | python3 -c '
-          import base64, json, sys
-          jwt = json.load(sys.stdin)["value"].split(".")[1]
-          claims = json.loads(base64.urlsafe_b64decode(jwt + "=" * (-len(jwt) % 4)))
-          for k in ("sub", "aud", "repository", "environment", "ref", "event_name"):
-              print(f"{k:12} {claims.get(k)}")'
-      - uses: aws-actions/configure-aws-credentials@v4
+
+          if [[ ! "$TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo "Invalid image tag: $TAG"
+            exit 1
+          fi
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+
+          echo "Deployment image tag: $TAG"
+          echo "Repository revision: $REF"
+
+      - name: Checkout the CI revision
+        uses: actions/checkout@v4
         with:
-          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
-          aws-region: ${{ vars.AWS_REGION }}
-      - run: aws eks update-kubeconfig --name "${{ vars.EKS_CLUSTER }}" --region "${{ vars.AWS_REGION }}"
-      - run: helm version   # Helm comes preinstalled on GitHub's Ubuntu runners
-      - name: Prometheus + Grafana (kube-prometheus-stack)
+          ref: ${{ steps.version.outputs.ref }}
+
+      - name: Check local Kubernetes access
+        shell: bash
+        env:
+          EXPECTED_CONTEXT: ${{ vars.KUBECONFIG_CONTEXT }}
         run: |
-          helm repo add prometheus-community https://prometheus-community.github.io/helm-charts --force-update
-          helm upgrade --install monitoring prometheus-community/kube-prometheus-stack --version 93.4.0 \
-            -n monitoring --create-namespace -f cluster/monitoring-values.yaml --wait --timeout 10m
-      - name: Image pull secret for private GHCR packages
-        # One read-only token lets the cluster pull all 50 private images, so no package has to be made public.
-        # Set the repository secret GHCR_PULL_TOKEN (classic PAT with only read:packages). Skipped when it is not set.
+          set -euo pipefail
+
+          command -v kubectl
+          command -v python3
+
+          echo "Kubernetes client:"
+          kubectl version --client
+
+          echo "Current Kubernetes context:"
+          CURRENT_CONTEXT="$(kubectl config current-context)"
+          echo "$CURRENT_CONTEXT"
+
+          if [[ -n "$EXPECTED_CONTEXT" && "$CURRENT_CONTEXT" != "$EXPECTED_CONTEXT" ]]; then
+            echo "Unexpected Kubernetes context."
+            echo "Expected: $EXPECTED_CONTEXT"
+            echo "Current:  $CURRENT_CONTEXT"
+            exit 1
+          fi
+
+          echo "Cluster nodes:"
+          kubectl get nodes -o wide
+
+          NOT_READY="$(kubectl get nodes --no-headers | awk '$2 !~ /^Ready/ {print $1}')"
+
+          if [[ -n "$NOT_READY" ]]; then
+            echo "One or more Kubernetes nodes are not Ready:"
+            echo "$NOT_READY"
+            exit 1
+          fi
+
+      - name: Validate deployment directories
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          test -f "$KUSTOMIZE_DIR/kustomization.yaml" || \
+          test -f "$KUSTOMIZE_DIR/Kustomization"
+
+          test -f "$MONITORING_DIR/kustomization.yaml" || \
+          test -f "$MONITORING_DIR/Kustomization"
+
+          test -f services.json
+
+          echo "Application manifests:"
+          kubectl kustomize "$KUSTOMIZE_DIR" >/dev/null
+
+          echo "Monitoring manifests:"
+          kubectl kustomize "$MONITORING_DIR" >/dev/null
+
+      - name: Create application namespace
+        run: |
+          kubectl create namespace "$NAMESPACE" \
+            --dry-run=client -o yaml | kubectl apply -f -
+
+      - name: Configure GHCR image pull secret
         env:
           GHCR_PULL_TOKEN: ${{ secrets.GHCR_PULL_TOKEN }}
+          GHCR_USERNAME: ${{ github.repository_owner }}
+        shell: bash
         run: |
-          if [ -z "$GHCR_PULL_TOKEN" ]; then echo "GHCR_PULL_TOKEN not set: the packages must be public"; exit 0; fi
-          kubectl create namespace "$NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
-          kubectl create secret docker-registry ghcr-pull -n "$NAMESPACE" --docker-server=ghcr.io \
-            --docker-username="${GITHUB_REPOSITORY_OWNER,,}" --docker-password="$GHCR_PULL_TOKEN" \
+          set -euo pipefail
+
+          if [[ -z "$GHCR_PULL_TOKEN" ]]; then
+            echo "GHCR_PULL_TOKEN is empty."
+            echo "The GHCR packages must be public or already accessible."
+            exit 0
+          fi
+
+          kubectl create secret docker-registry ghcr-pull \
+            --namespace "$NAMESPACE" \
+            --docker-server=ghcr.io \
+            --docker-username="$GHCR_USERNAME" \
+            --docker-password="$GHCR_PULL_TOKEN" \
             --dry-run=client -o yaml | kubectl apply -f -
-      - name: Helm upgrade (rolls back automatically on failure)
-        env:
-          EXTRA: ${{ inputs.blackfriday && '-f helm/railshack/values-blackfriday.yaml' || '' }}
-          APP_DOMAIN: ${{ vars.APP_DOMAIN }}       # e.g. railshack.prod-bat.site (empty = the ALB's own address)
-          ACM_CERT_ARN: ${{ vars.ACM_CERT_ARN }}   # ACM certificate for APP_DOMAIN and grafana.APP_DOMAIN (empty = HTTP only)
-          PULL_SECRET: ${{ secrets.GHCR_PULL_TOKEN != '' && 'ghcr-pull' || '' }}
-          REPLICAS: ${{ vars.REPLICAS }}           # optional: 1 = one pod per service (fits a new account's 8-vCPU limit)
+
+      - name: Deploy Prometheus and Grafana
+        shell: bash
         run: |
-          DOMAIN=()
-          if [ "$REPLICAS" = "1" ]; then           # one pod each: no PodDisruptionBudget, or it would block node changes
-            DOMAIN+=(--set defaults.replicas=1 --set defaults.pdb.enabled=false)
-          elif [ -n "$REPLICAS" ]; then DOMAIN+=(--set "defaults.replicas=$REPLICAS"); fi
-          [ -n "$PULL_SECRET" ] && DOMAIN+=(--set "imagePullSecrets[0].name=$PULL_SECRET")
-          [ -n "$APP_DOMAIN" ] && DOMAIN+=(--set access.host="$APP_DOMAIN")
-          [ -n "$ACM_CERT_ARN" ] && DOMAIN+=(--set-json "access.alb.certificateArns=[\"$ACM_CERT_ARN\"]")
-          helm upgrade --install railshack helm/railshack -n "$NAMESPACE" --create-namespace \
-            -f helm/railshack/values-eks.yaml $EXTRA "${DOMAIN[@]}" \
-            --set image.repository="${GITHUB_REPOSITORY_OWNER,,}" \
-            --set image.tag="${{ steps.v.outputs.tag }}" \
-            --atomic --wait --timeout 15m
-          kubectl get pods,pvc -n "$NAMESPACE" -o wide
-      - name: Smoke test through the public load balancer
+          set -euo pipefail
+
+          kubectl create namespace "$MONITORING_NAMESPACE" \
+            --dry-run=client -o yaml | kubectl apply -f -
+
+          kubectl apply -k "$MONITORING_DIR"
+
+          echo "Monitoring resources:"
+          kubectl get pods,services,pvc \
+            -n "$MONITORING_NAMESPACE" -o wide
+
+      - name: Deploy RailShack Kubernetes manifests
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          kubectl apply -k "$KUSTOMIZE_DIR"
+
+          echo "Application resources:"
+          kubectl get deployments,statefulsets,services \
+            -n "$NAMESPACE" -o wide
+
+      - name: Update all 50 service images
+        env:
+          IMAGE_TAG: ${{ steps.version.outputs.tag }}
+          IMAGE_OWNER: ${{ github.repository_owner }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Supports either:
+          #   [ {"name": "service-a"}, ... ]
+          # or:
+          #   { "services": [ {"name": "service-a"}, ... ] }
+
+          python3 - <<'PY' > /tmp/railshack-services.txt
+          import json
+
+          with open("services.json", encoding="utf-8") as f:
+              data = json.load(f)
+
+          services = data.get("services", []) if isinstance(data, dict) else data
+
+          if not isinstance(services, list) or not services:
+              raise SystemExit("services.json does not contain a service list")
+
+          for item in services:
+              if not isinstance(item, dict) or not item.get("name"):
+                  raise SystemExit(f"Invalid service entry: {item!r}")
+              print(item["name"])
+          PY
+
+          while IFS= read -r SERVICE; do
+            [[ -z "$SERVICE" ]] && continue
+
+            IMAGE="ghcr.io/${IMAGE_OWNER,,}/railshack-${SERVICE}:${IMAGE_TAG}"
+
+            echo "Updating $SERVICE to $IMAGE"
+
+            kubectl set image \
+              "deployment/$SERVICE" \
+              "$SERVICE=$IMAGE" \
+              --namespace "$NAMESPACE"
+          done < /tmp/railshack-services.txt
+
+      - name: Wait for application rollouts
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          while IFS= read -r SERVICE; do
+            [[ -z "$SERVICE" ]] && continue
+
+            echo "Waiting for deployment: $SERVICE"
+
+            kubectl rollout status \
+              "deployment/$SERVICE" \
+              --namespace "$NAMESPACE" \
+              --timeout=300s
+          done < /tmp/railshack-services.txt
+
+      - name: Verify MetalLB and application services
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "MetalLB components:"
+          kubectl get pods -n metallb-system -o wide
+
+          echo "Application services:"
+          kubectl get services -n "$NAMESPACE" -o wide
+
+          echo "Ingress resources:"
+          kubectl get ingress -n "$NAMESPACE" -o wide || true
+
+          echo "External LoadBalancer addresses:"
+          kubectl get services -A \
+            --field-selector spec.type=LoadBalancer -o wide
+
+      - name: Smoke test
         env:
           APP_DOMAIN: ${{ vars.APP_DOMAIN }}
-          ACM_CERT_ARN: ${{ vars.ACM_CERT_ARN }}
-        run: scripts/ci/smoke-remote.sh "$NAMESPACE"
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ -z "$APP_DOMAIN" ]]; then
+            echo "APP_DOMAIN is not configured."
+            echo "Skipping public-domain smoke test."
+            exit 0
+          fi
+
+          scripts/ci/smoke-remote.sh "$NAMESPACE"
+
+      - name: Deployment summary
+        if: always()
+        shell: bash
+        run: |
+          echo "## RailShack local kubeadm deployment" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Namespace: $NAMESPACE" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Image tag: ${{ steps.version.outputs.tag }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Kubernetes context: $(kubectl config current-context 2>/dev/null || echo unavailable)" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Application pods" >> "$GITHUB_STEP_SUMMARY"
+          kubectl get pods -n "$NAMESPACE" -o wide >> "$GITHUB_STEP_SUMMARY" 2>&1 || true
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Monitoring pods" >> "$GITHUB_STEP_SUMMARY"
+          kubectl get pods -n "$MONITORING_NAMESPACE" -o wide >> "$GITHUB_STEP_SUMMARY" 2>&1 || true
